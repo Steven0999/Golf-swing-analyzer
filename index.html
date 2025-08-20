@@ -1,0 +1,630 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Golf Swing Analyzer</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      background: #f5f5f5;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-start;
+      height: 100vh;
+      margin: 0;
+    }
+
+    h1 { margin: 10px 0; }
+
+    /* Wrapper – class switched dynamically */
+    #videoCanvasWrapper { margin-bottom: 15px; }
+
+    /* Overlay mode (canvas on top of video) */
+    .overlay-mode {
+      position: relative;
+      width: 640px;
+      height: 480px;
+      max-width: 95vw;
+    }
+    .overlay-mode video,
+    .overlay-mode canvas {
+      position: absolute;
+      top: 0; left: 0;
+      width: 100%; height: 100%;
+      border: 2px solid #333;
+      border-radius: 10px;
+    }
+
+    /* Side-by-side mode */
+    .side-mode {
+      display: flex;
+      flex-direction: row;
+      gap: 10px;
+      justify-content: center;
+      flex-wrap: wrap;
+      max-width: 95vw;
+    }
+    .side-mode video,
+    .side-mode canvas {
+      border: 2px solid #333;
+      border-radius: 10px;
+      width: 320px;
+      height: 240px;
+    }
+
+    #feedback {
+      margin-top: 8px;
+      font-size: 28px;
+      font-weight: bold;
+      color: #006400;
+      text-align: center;
+      max-width: 800px;
+    }
+
+    #phase {
+      margin-top: 6px;
+      font-size: 30px;
+      font-weight: bold;
+      color: #222;
+      text-align: center;
+    }
+
+    #notes {
+      margin-top: 16px;
+      font-size: 20px;
+      max-width: 800px;
+      text-align: left;
+      border: 2px solid #ccc;
+      border-radius: 8px;
+      padding: 10px;
+      background: #fff;
+      height: 200px;
+      overflow-y: auto;
+    }
+
+    .button-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      justify-content: center;
+      margin: 8px 0 4px;
+    }
+
+    button {
+      padding: 10px 16px;
+      border: none;
+      border-radius: 8px;
+      background: #333;
+      color: #fff;
+      font-size: 16px;
+      cursor: pointer;
+    }
+    button:hover { background: #555; }
+
+    #snapshots {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 8px;
+      max-width: 900px;
+      justify-content: center;
+    }
+    #snapshots img {
+      width: 200px;
+      border: 2px solid #333;
+      border-radius: 8px;
+    }
+
+    #cameraTip {
+      font-size: 18px;
+      margin-top: 6px;
+      color: #444;
+      font-style: italic;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <h1>Golf Swing Analyzer</h1>
+
+  <!-- Wrapper switches layout mode -->
+  <div id="videoCanvasWrapper" class="overlay-mode">
+    <video id="video" autoplay playsinline muted></video>
+    <canvas id="output"></canvas>
+  </div>
+
+  <div id="phase">Phase: Waiting...</div>
+  <div id="feedback">Waiting for swing...</div>
+  <div id="cameraTip">📸 Tip: Stand SIDE-ON to the camera for best analysis.</div>
+
+  <div class="button-row">
+    <button id="startBtn">Start Camera</button>
+    <button id="toggleBtn">Switch to Side-by-Side Mode</button>
+    <button id="switchCamBtn">Use Rear Camera</button>
+    <button id="exportBtn">Export PDF Report</button>
+    <button id="resetBtn">Reset Session</button>
+  </div>
+
+  <h2>Coaching Notes</h2>
+  <div id="notes"></div>
+
+  <h2>Snapshots</h2>
+  <div id="snapshots"></div>
+
+  <!-- TensorFlow.js -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.10.0/dist/tf.min.js"></script>
+  <!-- Pose Detection Model -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/pose-detection"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose"></script>
+  <!-- jsPDF -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+
+  <script>
+    const video = document.getElementById("video");
+    const canvas = document.getElementById("output");
+    const ctx = canvas.getContext("2d");
+    const feedback = document.getElementById("feedback");
+    const phaseEl = document.getElementById("phase");
+    const startBtn = document.getElementById("startBtn");
+    const exportBtn = document.getElementById("exportBtn");
+    const toggleBtn = document.getElementById("toggleBtn");
+    const switchCamBtn = document.getElementById("switchCamBtn");
+    const resetBtn = document.getElementById("resetBtn");
+    const notesDiv = document.getElementById("notes");
+    const snapshotsDiv = document.getElementById("snapshots");
+    const wrapper = document.getElementById("videoCanvasWrapper");
+
+    let detector;
+    let swingPhase = "setup";
+    let lastShoulderY = null;
+    let lockedPhases = {};
+    let overlayMode = true;          // layout flag
+    let currentFacing = "user";      // "user" | "environment" (front by default)
+    let mirrorCanvas = true;         // mirror when using front camera
+    let running = false;
+
+    // Inference throttle + cache
+    let busy = false;
+    let lastPoses = null;
+
+    // ------- Keep screen awake (Android-friendly) -------
+    let wakeLock;
+    async function keepScreenAwake(on) {
+      if (!('wakeLock' in navigator)) return;
+      try {
+        if (on && !wakeLock) wakeLock = await navigator.wakeLock.request('screen');
+        if (!on && wakeLock) { await wakeLock.release(); wakeLock = undefined; }
+      } catch (_) { /* ignore */ }
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) keepScreenAwake(true);
+    });
+    window.addEventListener("beforeunload", () => keepScreenAwake(false));
+
+    // ------- Layout mode helpers -------
+    function setMode(mode) {
+      // mode: "overlay" | "side"
+      overlayMode = (mode === "overlay");
+      if (overlayMode) {
+        wrapper.className = "overlay-mode";
+        toggleBtn.innerText = "Switch to Side-by-Side Mode";
+        localStorage.setItem("swingAnalyzerMode", "overlay");
+      } else {
+        wrapper.className = "side-mode";
+        toggleBtn.innerText = "Switch to Overlay Mode";
+        localStorage.setItem("swingAnalyzerMode", "side");
+      }
+    }
+
+    function initPreferredMode() {
+      const saved = localStorage.getItem("swingAnalyzerMode");
+      if (saved === "overlay" || saved === "side") {
+        setMode(saved);
+        return;
+      }
+      const isWide = window.matchMedia("(min-width: 900px)").matches;
+      setMode(isWide ? "side" : "overlay");
+    }
+    toggleBtn.addEventListener("click", () => {
+      setMode(overlayMode ? "side" : "overlay");
+    });
+
+    // ------- TensorFlow backend -------
+    async function initTF() {
+      try { await tf.setBackend('webgl'); } catch (e) { /* fallback to cpu if needed */ }
+      await tf.ready();
+    }
+
+    // ------- Camera helpers -------
+    function stopCurrentStream() {
+      if (video.srcObject) {
+        video.srcObject.getTracks().forEach(t => t.stop());
+        video.srcObject = null;
+      }
+    }
+
+    async function startStream(facingMode) {
+      stopCurrentStream();
+      const constraints = {
+        audio: false,
+        video: {
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          frameRate: { ideal: 30, max: 30 },
+          facingMode
+        }
+      };
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        video.srcObject = stream;
+
+        // Try to apply fps and Android camera capabilities
+        const [track] = stream.getVideoTracks();
+        if (track) {
+          if (track.applyConstraints) {
+            track.applyConstraints({ frameRate: { ideal: 30, max: 30 } }).catch(()=>{});
+            const caps = (typeof track.getCapabilities === 'function') ? track.getCapabilities() : {};
+            const adv = [];
+            if (caps.focusMode?.includes('continuous')) adv.push({ focusMode: 'continuous' });
+            if (caps.exposureMode?.includes('continuous')) adv.push({ exposureMode: 'continuous' });
+            if (caps.whiteBalanceMode?.includes('continuous')) adv.push({ whiteBalanceMode: 'continuous' });
+            if (caps.zoom) {
+              const z = Math.min(1.5, caps.zoom.max || 1);
+              adv.push({ zoom: z });
+            }
+            if (adv.length) track.applyConstraints({ advanced: adv }).catch(()=>{});
+          }
+        }
+
+        return new Promise(resolve => {
+          video.onloadedmetadata = () => {
+            canvas.width  = video.videoWidth  || 640;
+            canvas.height = video.videoHeight || 480;
+
+            // Downscale canvas on mid/low-end devices to reduce load
+            const maxW = 960; // try 854 or 640 if needed
+            if (canvas.width > maxW) {
+              const r = maxW / canvas.width;
+              canvas.width  = Math.round(canvas.width * r);
+              canvas.height = Math.round(canvas.height * r);
+            }
+            resolve();
+          };
+        });
+      } catch (err) {
+        console.error("Camera access failed, fallback to default.", err);
+        const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        video.srcObject = stream;
+        return new Promise(resolve => {
+          video.onloadedmetadata = () => {
+            canvas.width  = video.videoWidth  || 640;
+            canvas.height = video.videoHeight || 480;
+            resolve();
+          };
+        });
+      }
+    }
+
+    async function initCamera() {
+      mirrorCanvas = (currentFacing === "user");
+      await startStream(currentFacing);
+    }
+
+    // Switch between front & rear cameras on the fly
+    switchCamBtn.addEventListener("click", async () => {
+      currentFacing = (currentFacing === "user") ? "environment" : "user";
+      mirrorCanvas = (currentFacing === "user");
+      switchCamBtn.innerText = currentFacing === "user" ? "Use Rear Camera" : "Use Front Camera";
+      lastShoulderY = null; // reset motion baseline when switching
+      await startStream(currentFacing);
+    });
+
+    // ------- Model -------
+    async function initModel() {
+      detector = await poseDetection.createDetector(
+        poseDetection.SupportedModels.MoveNet,
+        { modelType: poseDetection.movenet.modelType.SINGLEPOSE_LIGHTNING }
+      );
+      // Warmup to avoid first-frame stall
+      try { await detector.estimatePoses(video, { flipHorizontal: mirrorCanvas }); } catch (_e) {}
+    }
+
+    // ------- Drawing -------
+    function drawKeypoints(keypoints) {
+      keypoints.forEach(kp => {
+        if (kp.score > 0.5) {
+          ctx.beginPath();
+          ctx.arc(kp.x, kp.y, 6, 0, 2 * Math.PI);
+          ctx.fillStyle = "red";
+          ctx.fill();
+        }
+      });
+    }
+
+    function drawSkeleton(keypoints) {
+      const adjacentPairs = poseDetection.util.getAdjacentPairs(poseDetection.SupportedModels.MoveNet);
+      ctx.strokeStyle = "lime";
+      ctx.lineWidth = 3;
+      adjacentPairs.forEach(([i, j]) => {
+        const kp1 = keypoints[i];
+        const kp2 = keypoints[j];
+        if (kp1.score > 0.5 && kp2.score > 0.5) {
+          ctx.beginPath();
+          ctx.moveTo(kp1.x, kp1.y);
+          ctx.lineTo(kp2.x, kp2.y);
+          ctx.stroke();
+        }
+      });
+    }
+
+    // ------- Geometry helpers -------
+    function getAngle(a, b, c) {
+      const ab = { x: a.x - b.x, y: a.y - b.y };
+      const cb = { x: c.x - b.x, y: c.y - b.y };
+      const dot = ab.x * cb.x + ab.y * cb.y;
+      const magAB = Math.hypot(ab.x, ab.y);
+      const magCB = Math.hypot(cb.x, cb.y);
+      const angle = Math.acos(dot / (magAB * magCB));
+      return angle * (180 / Math.PI);
+    }
+
+    // ------- Phase detection -------
+    function detectSwingPhase(keypoints) {
+      const leftShoulder = keypoints.find(k => k.name === "left_shoulder");
+      const leftElbow    = keypoints.find(k => k.name === "left_elbow");
+      const leftHip      = keypoints.find(k => k.name === "left_hip");
+      const rightKnee    = keypoints.find(k => k.name === "right_knee");
+      const leftKnee     = keypoints.find(k => k.name === "left_knee");
+
+      if (!leftShoulder || !leftElbow || !leftHip) return swingPhase;
+
+      if (lastShoulderY === null) lastShoulderY = leftShoulder.y;
+      const shoulderRise = lastShoulderY - leftShoulder.y; // + up, - down
+      lastShoulderY = leftShoulder.y;
+
+      switch (swingPhase) {
+        case "setup":
+          if (shoulderRise > 5) swingPhase = "backswing";
+          break;
+        case "backswing":
+          if (shoulderRise < -5) swingPhase = "impact";
+          break;
+        case "impact":
+          if (rightKnee && leftKnee && rightKnee.y < leftKnee.y - 20) {
+            swingPhase = "follow-through";
+          }
+          break;
+        case "follow-through":
+          if (Math.abs(shoulderRise) < 2) swingPhase = "setup";
+          break;
+      }
+      return swingPhase;
+    }
+
+    // ------- Notes & snapshots -------
+    function saveNoteAndSnapshot(phase, message) {
+      if (lockedPhases[phase]) return; // only record once per phase
+      lockedPhases[phase] = true;
+
+      const note = document.createElement("div");
+      note.textContent = phase.toUpperCase() + ": " + message;
+      notesDiv.appendChild(note);
+
+      const img = new Image();
+      img.src = canvas.toDataURL("image/png");
+      snapshotsDiv.appendChild(img);
+    }
+
+    // ------- Phase-specific analysis -------
+    function analyzeByPhase(keypoints, phase) {
+      const leftShoulder = keypoints.find(k => k.name === "left_shoulder");
+      const rightShoulder = keypoints.find(k => k.name === "right_shoulder");
+      const leftHip = keypoints.find(k => k.name === "left_hip");
+      const rightHip = keypoints.find(k => k.name === "right_hip");
+      const leftElbow = keypoints.find(k => k.name === "left_elbow");
+      const leftKnee = keypoints.find(k => k.name === "left_knee");
+      const rightKnee = keypoints.find(k => k.name === "right_knee");
+
+      let advice = "";
+
+      if (phase === "setup") {
+        const shoulderY = (leftShoulder.y + rightShoulder.y) / 2;
+        const hipY = (leftHip.y + rightHip.y) / 2;
+        if (hipY - shoulderY < 80) {
+          advice = "Setup: Stand taller, straighten spine.";
+        } else {
+          advice = "Setup: Good posture.";
+          saveNoteAndSnapshot("setup", "Good stance achieved ✅");
+        }
+      }
+
+      if (phase === "backswing" && leftElbow && leftShoulder && leftHip) {
+        const backswingAngle = getAngle(leftElbow, leftShoulder, leftHip);
+        if (backswingAngle < 30) {
+          advice = "Backswing: Rotate more, lift club higher.";
+        } else if (backswingAngle > 100) {
+          advice = "Backswing: Too steep, control shoulder turn.";
+        } else {
+          advice = "Backswing: Nice rotation.";
+          saveNoteAndSnapshot("backswing", "Backswing rotation ✅");
+        }
+      }
+
+      if (phase === "impact" && leftShoulder && rightShoulder && leftHip && rightHip) {
+        const shoulderLine = Math.abs(leftShoulder.y - rightShoulder.y);
+        const hipLine = Math.abs(leftHip.y - rightHip.y);
+        if (shoulderLine > 40) {
+          advice = "Impact: Shoulders tilted – keep head steady.";
+        } else if (hipLine > 40) {
+          advice = "Impact: Hips sliding – rotate instead.";
+        } else {
+          advice = "Impact: Solid strike position.";
+          saveNoteAndSnapshot("impact", "Solid strike ✅");
+        }
+      }
+
+      if (phase === "follow-through" && leftKnee && rightKnee) {
+        if (rightKnee.y < leftKnee.y - 20) {
+          advice = "Follow-through: Good weight transfer.";
+          saveNoteAndSnapshot("follow-through", "Good follow-through ✅");
+        } else {
+          advice = "Follow-through: Shift weight to lead leg.";
+        }
+      }
+
+      feedback.innerText = advice;
+      phaseEl.innerText = "Phase: " + phase;
+    }
+
+    // ------- Non-blocking render + inference loops -------
+    function drawFrameAndOverlay() {
+      ctx.save();
+      if (mirrorCanvas) { ctx.translate(canvas.width, 0); ctx.scale(-1, 1); }
+
+      // Draw the live video
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+      // Draw last known pose (if any)
+      if (lastPoses && lastPoses.length > 0) {
+        const keypoints = lastPoses[0].keypoints;
+        drawKeypoints(keypoints);
+        drawSkeleton(keypoints);
+
+        const phase = detectSwingPhase(keypoints);
+        analyzeByPhase(keypoints, phase);
+      }
+
+      ctx.restore();
+    }
+
+    async function maybeInfer() {
+      if (busy || !detector) return;
+      busy = true;
+      try {
+        const poses = await detector.estimatePoses(video, { flipHorizontal: mirrorCanvas });
+        if (poses && poses.length) lastPoses = poses;
+      } catch (e) {
+        console.warn("estimatePoses failed:", e);
+      } finally {
+        setTimeout(() => { busy = false; }, 0);
+      }
+    }
+
+    function frameLoopRAF() {
+      if (!running) return;
+      drawFrameAndOverlay();
+      maybeInfer();
+      requestAnimationFrame(frameLoopRAF);
+    }
+
+    function frameLoopRVFC() {
+      if (!running) return;
+      drawFrameAndOverlay();
+      maybeInfer();
+      if (typeof video.requestVideoFrameCallback === 'function') {
+        video.requestVideoFrameCallback(frameLoopRVFC);
+      } else {
+        requestAnimationFrame(frameLoopRAF);
+      }
+    }
+
+    // ------- Buttons & lifecycle -------
+    startBtn.addEventListener("click", async () => {
+      startBtn.disabled = true;
+      switchCamBtn.innerText = currentFacing === "user" ? "Use Rear Camera" : "Use Front Camera";
+      initPreferredMode();
+      await keepScreenAwake(true);
+      await initTF();
+      await initCamera();
+      await initModel();
+
+      running = true;
+      if (typeof video.requestVideoFrameCallback === 'function') {
+        video.requestVideoFrameCallback(frameLoopRVFC);
+      } else {
+        frameLoopRAF();
+      }
+    });
+
+    exportBtn.addEventListener("click", () => {
+      const { jsPDF } = window.jspdf;
+      const doc = new jsPDF();
+
+      doc.setFontSize(22);
+      doc.text("Golf Swing Coaching Report", 20, 20);
+      doc.setFontSize(12);
+      doc.text("Date: " + new Date().toLocaleString(), 20, 30);
+
+      doc.setFontSize(16);
+      doc.text("Coaching Notes:", 20, 45);
+      const notes = Array.from(notesDiv.querySelectorAll("div")).map(n => n.textContent);
+      let y = 55;
+      notes.forEach(note => {
+        doc.setFontSize(12);
+        doc.text("- " + note, 20, y);
+        y += 10;
+      });
+
+      doc.setFontSize(16);
+      y += 10;
+      doc.text("Snapshots:", 20, y);
+      y += 10;
+      const imgs = snapshotsDiv.querySelectorAll("img");
+      imgs.forEach((img) => {
+        if (y > 250) { doc.addPage(); y = 20; }
+        doc.addImage(img.src, "PNG", 20, y, 60, 45);
+        y += 55;
+      });
+
+      doc.save("golf_swing_report.pdf");
+    });
+
+    resetBtn.addEventListener("click", () => {
+      notesDiv.innerHTML = "";
+      snapshotsDiv.innerHTML = "";
+      lockedPhases = {};
+      swingPhase = "setup";
+      lastShoulderY = null;
+      feedback.innerText = "Session reset. Ready for setup.";
+      phaseEl.innerText = "Phase: Setup";
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (video.videoWidth && video.videoHeight) {
+        ctx.save();
+        if (mirrorCanvas) { ctx.translate(canvas.width, 0); ctx.scale(-1, 1); }
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        ctx.restore();
+      }
+    });
+
+    // Pause/resume when tab visibility changes (prevents backlogs/freezes)
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        running = false;
+      } else {
+        if (!running) {
+          running = true;
+          if (typeof video.requestVideoFrameCallback === 'function') {
+            video.requestVideoFrameCallback(frameLoopRVFC);
+          } else {
+            frameLoopRAF();
+          }
+        }
+      }
+    });
+
+    // Smart default layout on load (or restore preference)
+    initPreferredMode();
+
+    // Re-apply smart default on resize only if no saved preference
+    window.addEventListener("resize", () => {
+      const saved = localStorage.getItem("swingAnalyzerMode");
+      if (!saved) {
+        const isWide = window.matchMedia("(min-width: 900px)").matches;
+        setMode(isWide ? "side" : "overlay");
+      }
+    });
+  </script>
+</body>
+    </html>
